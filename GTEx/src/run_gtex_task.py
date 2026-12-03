@@ -1,4 +1,4 @@
-"""Thin HZ2 task selector; DIG owns GTEx TPM processing and GMT construction."""
+"""Run one declared GTEx task from the shared task manifest."""
 from __future__ import annotations
 
 import argparse
@@ -32,18 +32,70 @@ def _hz2_settings(root: Path) -> dict[str, str]:
     raise SystemExit("HZ2 settings are missing from config/hz_consensus_model_manifest.tsv")
 
 
+def _evaluate_if_requested(*, task: dict[str, str], out_root: Path, dig_repo: Path, env: dict[str, str]) -> int:
+    if env.get("GENESET_SKIP_EVALUATION") == "1":
+        return 0
+    references = [path for path in env.get("GENESET_EVALUATION_REFERENCES", "").split(":") if path]
+    if not references:
+        raise SystemExit("evaluation references were not forwarded; use --skip-evaluation to disable evaluation")
+    gmt_root = (out_root / task["output_relative_path"]).parent
+    command = [
+        env.get("PYTHON_BIN", sys.executable), "-c",
+        "import sys; from pathlib import Path; from geneset_extractors.core.gene_set_evaluation import write_gmt_evaluation; "
+        "root=Path(sys.argv[1]); refs=sys.argv[2:]; gmts=sorted(root.rglob('genesets.gmt')); "
+        "leaves=[gmt for gmt in gmts if not any(gmt.parent in other.parent.parents for other in gmts if other != gmt)]; "
+        "[write_gmt_evaluation(gmt, refs, gmt.with_suffix('.evaluation.tsv')) for gmt in leaves]",
+        str(gmt_root), *references,
+    ]
+    print("$ " + " ".join(command), flush=True)
+    evaluation_env = dict(env)
+    dig_src = str(dig_repo / "src")
+    evaluation_env["PYTHONPATH"] = dig_src + (
+        os.pathsep + evaluation_env["PYTHONPATH"] if evaluation_env.get("PYTHONPATH") else ""
+    )
+    return subprocess.run(command, check=False, env=evaluation_env).returncode
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("--smoke", "full"))
+    parser.add_argument("mode", choices=("smoke", "full"))
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--out-root", required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     task = _task(root, args.task_id)
-    if task["model_id"] != "HZ2" or task["dig_identifier"] != "gtex_hz_consensus":
-        raise SystemExit("run_gtex_task.py only dispatches the HZ2 consensus extension")
+    dig_repo = Path(os.environ.get("DIG_REPO", root.parents[1] / "dig-gene-set-extractors")).resolve()
+    if not (dig_repo / "src/geneset_extractors").is_dir():
+        raise SystemExit(
+            "DIG_REPO must identify a dig-gene-set-extractors checkout: "
+            f"DIG_REPO={os.environ.get('DIG_REPO', '')!r}; resolved={dig_repo}; "
+            f"expected={dig_repo / 'src/geneset_extractors'}"
+        )
+    if task["model_id"] != "HZ2":
+        if args.mode == "smoke":
+            raise SystemExit("standard GTEx manifest tasks require full mode")
+        required = {
+            "counts_gct": _input("GTEX_V10_COUNTS_GCT"),
+            "sample_metadata_tsv": _input("GTEX_V10_SAMPLE_ATTRIBUTES_TSV"),
+            "subject_metadata_tsv": _input("GTEX_V10_SUBJECT_PHENOTYPES_TSV"),
+            "gtf": _input("GTEX_GTF"),
+        }
+        command = [
+            "bash", str(root / "run/build_genesets.sh"),
+            "--models", task["model_id"], "--tissues", task["partition_id"],
+            "--tissue_granularity", "broad", "--counts_gct", required["counts_gct"],
+            "--sample_metadata_tsv", required["sample_metadata_tsv"],
+            "--subject_metadata_tsv", required["subject_metadata_tsv"], "--gtf", required["gtf"],
+            "--dig_dir", str(dig_repo), "--out_root", str(Path(args.out_root).resolve()), "--overwrite",
+        ]
+        if task["model_id"].startswith("HZ"):
+            command.extend(["--human_gene_info", _input("GTEX_V8_HUMAN_GENE_INFO")])
+        print("$ " + " ".join(command), flush=True)
+        result = subprocess.run(command, check=False, env=os.environ.copy()).returncode
+        return result if result else _evaluate_if_requested(task=task, out_root=Path(args.out_root).resolve(), dig_repo=dig_repo, env=os.environ.copy())
+
     settings = _hz2_settings(root)
-    if args.mode == "--smoke":
+    if args.mode == "smoke":
         inputs = {
             "expression_gct": root / "tests/fixtures/gtex_hz_consensus_expression.gct",
             "sample_attributes_tsv": root / "tests/fixtures/gtex_hz_consensus_sample_attributes.tsv",
@@ -58,7 +110,6 @@ def main() -> int:
     for label, path in inputs.items():
         if not path.is_file():
             raise SystemExit(f"missing committed smoke fixture {label}: {path}")
-    dig_repo = Path(os.environ.get("DIG_REPO", root.parents[1] / "dig-gene-set-extractors")).resolve()
     cli = dig_repo / "src/geneset_extractors/cli.py"
     if not cli.is_file():
         raise SystemExit("DIG_REPO must identify a dig-gene-set-extractors checkout")
@@ -82,7 +133,8 @@ def main() -> int:
     environment = dict(os.environ)
     dig_src = str(dig_repo / "src")
     environment["PYTHONPATH"] = dig_src + (os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else "")
-    return subprocess.run(command, check=False, env=environment).returncode
+    result = subprocess.run(command, check=False, env=environment).returncode
+    return result if result else _evaluate_if_requested(task=task, out_root=Path(args.out_root).resolve(), dig_repo=dig_repo, env=environment)
 
 
 if __name__ == "__main__":
